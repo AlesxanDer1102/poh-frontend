@@ -22,20 +22,27 @@ const postJson = (body) => ({
 
 /**
  * POST /api/auth/challenge — get a single-use SIWE message plus the liveness challenge
- * parameters ({ requiredBlinks, minSamples, maxSamples, minDurationMs, maxDurationMs }).
+ * parameters. Client mode: { requiredBlinks, minSamples, maxSamples, minDurationMs, maxDurationMs }.
+ * Server mode: { mode: 'server', cues[], windowMs, fps, frameWidth, frameHeight, jpegQuality, maxFrames, ... }.
  */
 export function requestChallenge(address) {
   return request('/api/auth/challenge', postJson({ address }), 'challenge_failed');
 }
 
 /**
- * POST /api/validate — send the signed SIWE message and the descriptor samples captured
- * during the liveness challenge; the server registers the proof on-chain.
+ * POST /api/validate — send the signed SIWE message and the liveness evidence; the server
+ * registers the proof on-chain. Exactly one evidence kind, matching the challenge's mode:
+ *  - `samples` (backend LIVENESS_MODE=client, config C2): descriptors computed in the browser;
+ *  - `frames` + `device` (LIVENESS_MODE=server, config C3): [{ t, jpeg(base64) }] and weak device
+ *    signals; the server derives blinks and the descriptor. A server in this mode rejects `samples`.
  * In semaphore issuance mode `identityCommitment` (decimal string) is required: the validators
  * admit it to the HumanityIssuer group. Omit it in legacy mode.
  */
-export function validate({ address, message, signature, nonce, samples, identityCommitment }) {
-  const body = { address, message, signature, nonce, samples };
+export function validate({ address, message, signature, nonce, samples, frames, device, identityCommitment }) {
+  const body = { address, message, signature, nonce };
+  if (samples !== undefined) body.samples = samples;
+  if (frames !== undefined) body.frames = frames;
+  if (device !== undefined) body.device = device;
   if (identityCommitment !== undefined) body.identityCommitment = identityCommitment;
   return request('/api/validate', postJson(body), 'validate_failed');
 }

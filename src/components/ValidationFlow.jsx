@@ -22,6 +22,10 @@ const ERROR_MESSAGES = {
   invalid_commitment: 'The holder identity commitment was rejected by the server. Reload the page and try again.',
   db_unavailable: 'The backend database is unavailable. Try again later.',
   signature_rejected: 'You rejected the signature request in your wallet.',
+  descriptor_payload_rejected: 'This server computes the face data itself and does not accept browser-computed descriptors.',
+  busy_try_again: 'The liveness analyser is busy. Press Restart in a few seconds.',
+  liveness_unavailable: 'The liveness analyser is unavailable right now. Press Restart in a few seconds.',
+  payload_too_large: 'The captured video was too large. Press Restart to try again.',
 };
 
 /** User-facing text for `validation_failed` reasons. */
@@ -34,6 +38,21 @@ const REASON_MESSAGES = {
   invalid_timestamps: 'The challenge timing was invalid. Please try again.',
   timestamps_out_of_window: 'The challenge was completed too fast or too slowly. Please try again.',
   invalid_samples: 'The face data was malformed. Please try again.',
+  // Server-side liveness (C3)
+  no_blink: 'No blink was detected. Blink once each time the screen says BLINK NOW.',
+  blink_wrong_time: 'Your blinks did not match the prompts. Blink right when the screen says BLINK NOW.',
+  too_many_blinks: 'Too many blinks were detected. Blink only when prompted.',
+  too_many_uncued_blinks: 'You blinked too often between prompts. Blink only when the screen says BLINK NOW.',
+  face_not_detected: 'Your face was not visible in enough frames. Face the camera in good light and try again.',
+  multiple_faces: 'More than one face was visible. Only the person being verified should be in frame.',
+  eyes_not_open: 'Your eyes were not clearly visible. Remove glasses glare or hats and try again.',
+  insufficient_open_eye_frames: 'Not enough clear frames with open eyes. Please try again.',
+  static_samples: 'The captured frames looked static. Please try again.',
+  invalid_frames: 'The captured frames were malformed. Please try again.',
+  frames_count_out_of_range: 'The capture had too few or too many frames. Please try again.',
+  frame_gap_too_large: 'The capture stalled (your browser dropped frames). Close heavy tabs and try again.',
+  frames_do_not_cover_window: 'The capture did not cover the whole challenge. Please try again.',
+  too_fast: 'The challenge was submitted too fast. Please try again.',
 };
 
 /** Normalise any thrown error into the { error, reason } shape ErrorCard renders. */
@@ -320,10 +339,10 @@ export function ValidationFlow() {
 
   // Step 2: samples were captured during the liveness challenge; sign the server's message
   // to prove wallet ownership, then submit everything.
-  async function handleBiometric({ samples }) {
+  async function handleBiometric({ samples, frames, device }) {
     setError(null);
     setResult(null);
-    if (!samples) {
+    if (!samples && !frames) {
       setError({
         error: 'descriptor_missing',
         reason:
@@ -342,7 +361,8 @@ export function ValidationFlow() {
         message: challenge.message,
         signature,
         nonce: challenge.nonce,
-        samples,
+        // Exactly one evidence kind: browser descriptors (C2) or server-analysed frames (C3).
+        ...(frames ? { frames, device } : { samples }),
         // Only the PUBLIC commitment leaves the browser; the identity secret never does.
         ...(identity ? { identityCommitment: identity.commitment.toString() } : {}),
       });

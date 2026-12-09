@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import * as faceapi from 'face-api.js';
 import { getFaceLandmarker, LivenessDetector } from '../lib/liveness.js';
+import { captureFrames, collectDeviceSignals, cueState } from '../lib/frameCapture.js';
+import { playCueBeep, prepareAudio } from '../lib/cueBeep.js';
 
 const FACEAPI_MODEL_URL = '/models';
 const SAMPLE_GAP_MS = 250; // pause between extra samples taken after the blinks
@@ -37,12 +39,19 @@ const RESTARTABLE = ['done', 'timeout', 'camera-error', 'challenge-error'];
  *
  * Client-side liveness only: the server can check the samples are consistent and
  * time-plausible, but cannot tell a live face from an injected video stream.
+ *
+ * Server-side liveness (challenge.liveness.mode === 'server', backend config C3): the server
+ * sends random blink cues. This component only shows "Blink now" at those offsets and captures
+ * JPEG frames (+ weak device signals) for the whole window; the server computes blinks and the
+ * descriptor. MediaPipe, if loaded, is UX feedback only and nothing computed from it is sent.
+ * Emits { frames: [{ t, jpeg }], device }.
  */
 export function FaceCapture({ getChallenge, onResult, onStatus }) {
   const videoRef = useRef(null);
   const rafRef = useRef(0);
   const runRef = useRef(0); // id of the active challenge run; bumping it cancels the loop
   const landmarkerRef = useRef(null);
+  const audioRef = useRef(null); // AudioContext for the cue beep (created on the start gesture)
 
   const [status, setStatus] = useState('loading-models');
   const [blinks, setBlinks] = useState(0);
@@ -50,6 +59,8 @@ export function FaceCapture({ getChallenge, onResult, onStatus }) {
   const [sampleCount, setSampleCount] = useState(0);
   const [faceApiReady, setFaceApiReady] = useState(false);
   const [mediapipeReady, setMediapipeReady] = useState(false);
+  const [cue, setCue] = useState({ active: false, index: -1, done: 0 });
+  const [serverCues, setServerCues] = useState(0); // number of server cues of the running challenge (0 = client mode)
 
   // Lift status changes so the parent stepper can reflect them.
   useEffect(() => {
@@ -85,21 +96,14 @@ export function FaceCapture({ getChallenge, onResult, onStatus }) {
       runRef.current += 1;
       cancelAnimationFrame(rafRef.current);
       stopStream(videoRef.current);
+      audioRef.current?.close?.().catch?.(() => {});
+      audioRef.current = null;
     };
   }, []);
 
   async function startChallenge() {
-    if (!mediapipeReady) {
-      setStatus('mediapipe-missing');
-      return;
-    }
-    if (!faceApiReady) {
-      // Without face-api there is nothing to sample; let the parent explain it.
-      setStatus('descriptor-models-missing');
-      onResult({ samples: null });
-      return;
-    }
-
+    // Must happen synchronously in the click handler (autoplay policy), before any await.
+    audioRef.current = prepareAudio(audioRef.current);
     const runId = ++runRef.current;
     const active = () => runRef.current === runId;
 
@@ -113,8 +117,26 @@ export function FaceCapture({ getChallenge, onResult, onStatus }) {
     }
     if (!active()) return;
 
+    const serverMode = challenge.liveness.mode === 'server';
+    // Client-side liveness (C2) needs both model sets; server-side liveness (C3) needs neither.
+    if (!serverMode) {
+      if (!mediapipeReady) {
+        setStatus('mediapipe-missing');
+        return;
+      }
+      if (!faceApiReady) {
+        // Without face-api there is nothing to sample; let the parent explain it.
+        setStatus('descriptor-models-missing');
+        onResult({ samples: null });
+        return;
+      }
+    }
+
+    let stream;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: serverMode ? { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } } : true,
+      });
       if (!videoRef.current || !active()) {
         stream.getTracks().forEach((t) => t.stop());
         return;
@@ -128,8 +150,23 @@ export function FaceCapture({ getChallenge, onResult, onStatus }) {
 
     setBlinks(0);
     setSampleCount(0);
+    setCue({ active: false, index: -1, done: 0 });
+    setServerCues(serverMode ? challenge.liveness.cues.length : 0);
     setRequiredBlinks(challenge.liveness.requiredBlinks);
     setStatus('liveness');
+
+    if (serverMode) {
+      const captured = await runServerChallenge(challenge.liveness, active, stream);
+      stopStream(videoRef.current);
+      if (!active()) return;
+      if (!captured) {
+        setStatus('timeout');
+        return;
+      }
+      setStatus('done');
+      onResult(captured);
+      return;
+    }
 
     const samples = await runChallenge(challenge.liveness, active);
     stopStream(videoRef.current);
@@ -141,6 +178,41 @@ export function FaceCapture({ getChallenge, onResult, onStatus }) {
     }
     setStatus('done');
     onResult({ samples });
+  }
+
+  /**
+   * Server-side liveness: show the cues, capture frames. No detection result leaves the browser.
+   * @returns {Promise<{ frames: Array<{t:number,jpeg:string}>, device: object } | null>}
+   */
+  async function runServerChallenge(params, active, stream) {
+    const video = videoRef.current;
+    const landmarker = landmarkerRef.current;
+    const detector = landmarker ? new LivenessDetector({ requiredBlinks: params.requiredBlinks }) : null; // UX only
+    const device = await collectDeviceSignals(stream);
+    let lastCue = -1;
+    const frames = await captureFrames({
+      video,
+      params,
+      active,
+      onTick: (elapsed) => {
+        const next = cueState(params.cues, elapsed);
+        if (next.active !== (lastCue >= 0) || next.index !== lastCue) {
+          const onset = next.active && next.index !== lastCue;
+          lastCue = next.active ? next.index : -1;
+          setCue(next);
+          if (onset) playCueBeep(audioRef.current);
+        }
+        if (detector && video.readyState >= 2) {
+          try {
+            setBlinks(detector.update(landmarker.detectForVideo(video, performance.now())).blinks);
+          } catch {
+            /* feedback only: ignore MediaPipe hiccups */
+          }
+        }
+      },
+    });
+    setSampleCount(frames?.length ?? 0);
+    return frames ? { frames, device } : null;
   }
 
   /**
@@ -218,6 +290,18 @@ export function FaceCapture({ getChallenge, onResult, onStatus }) {
           style={{ display: isLive ? 'block' : 'none' }}
         />
         {isLive && <div className="camera__frame" aria-hidden="true" />}
+        {/* Overlay is a DOM element over the <video>; frames are drawn from the video element itself
+            (captureFrames -> ctx.drawImage(video)), so it never appears in the captured images. */}
+        {isLive && serverCues > 0 && (
+          <div className={`camera__cue${cue.active ? ' is-active' : ''}`} role="status" aria-live="assertive" aria-atomic="true">
+            {cue.active && (
+              <span className="camera__cue-text">
+                BLINK NOW
+                <span className="camera__cue-count">{cue.index + 1} of {serverCues}</span>
+              </span>
+            )}
+          </div>
+        )}
         {isLive && (
           <span className="camera__badge">
             <span className="pill pill--danger pill--busy">
@@ -239,8 +323,12 @@ export function FaceCapture({ getChallenge, onResult, onStatus }) {
 
       {status === 'liveness' && (
         <div className="blink">
-          <span className="blink__label">
-            Blink {requiredBlinks} times, looking at the camera ({sampleCount} sample{sampleCount === 1 ? '' : 's'} captured)
+          <span className="blink__label" style={cue.active ? { fontWeight: 700, color: 'var(--danger, #c62828)' } : undefined}>
+            {serverCues > 0
+              ? cue.active
+                ? `BLINK NOW (${cue.index + 1} of ${serverCues})`
+                : `Look at the camera and blink when prompted (${serverCues} prompts)`
+              : `Blink ${requiredBlinks} times, looking at the camera (${sampleCount} sample${sampleCount === 1 ? '' : 's'} captured)`}
           </span>
           <span className="blink__dots">
             {Array.from({ length: requiredBlinks }).map((_, i) => (

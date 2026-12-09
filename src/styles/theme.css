@@ -521,6 +521,56 @@ a:hover {
   z-index: 2;
 }
 
+/* Server-mode blink cue: impossible-to-miss overlay on top of the video (frames are captured from the
+   <video> element, so this never reaches the server). */
+.camera__cue {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  border: 0 solid transparent;
+}
+.camera__cue.is-active {
+  background: rgba(255, 214, 0, 0.35);
+  border: 10px solid #ffd600;
+  animation: cue-flash 0.4s ease-in-out infinite alternate;
+}
+.camera__cue-text {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 0.4rem 1.2rem;
+  border-radius: var(--r);
+  background: #000;
+  color: #ffd600;
+  border: 3px solid #ffd600;
+  font-size: clamp(1.8rem, 8vw, 3rem);
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  line-height: 1.1;
+}
+.camera__cue-count {
+  font-size: 0.9rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+@keyframes cue-flash {
+  from {
+    background: rgba(255, 214, 0, 0.15);
+  }
+  to {
+    background: rgba(255, 214, 0, 0.45);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .camera__cue.is-active {
+    animation: none; /* static high-contrast overlay, no flashing */
+    background: rgba(255, 214, 0, 0.35);
+  }
+}
+
 /* --------------------------- Blink progress --------------------------- */
 
 .blink {
